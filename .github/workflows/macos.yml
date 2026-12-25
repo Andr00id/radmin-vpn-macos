@@ -11,7 +11,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14   # Apple Silicon
+    runs-on: macos-latest   # Apple Silicon
     steps:
       - uses: actions/checkout@v4
 
