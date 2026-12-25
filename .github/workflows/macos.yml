@@ -34,6 +34,9 @@ jobs:
         run: |
           lipo -archs build/tap_bridge | grep -q 'arm64'
           lipo -archs build/tap_bridge | grep -q 'x86_64'
+          # Ensure rvpnnetmp.sys contains no Ring-0 control-register instructions
+          # (e.g. mingw inline KeGetCurrentIrql -> mov %cr8,%rax crashes Wine).
+          ! x86_64-w64-mingw32-objdump -d build/rvpnnetmp.sys | grep -E '%cr[0-8]|[[:space:]](cli|sti|rdmsr|wrmsr)([[:space:]]|$)'
           # Verify wow64cpu.dll builtin stamp at offset 0x40 and no HIGH_ENTROPY_VA/DYNAMIC_BASE
           python3 -c '
           import struct, sys

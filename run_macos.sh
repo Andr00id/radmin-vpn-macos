@@ -495,9 +495,10 @@ relay_one() {
     local cmd="$1" ip4='([0-9]{1,3}\.){3}[0-9]{1,3}'
     # Groups: 1 = address, 2 = last repeated octet of ip4, 3 = prefix length.
     if [[ "$cmd" =~ ^ip\ addr\ add\ ($ip4)/([0-9]{1,2})\  ]]; then
-        local ip="${BASH_REMATCH[1]}" mask
+        # Capture all BASH_REMATCH groups before calling _valid_ipv4 (which uses =~).
+        local ip="${BASH_REMATCH[1]}" prefix="${BASH_REMATCH[3]}" mask
         _valid_ipv4 "$ip" || { echo "relay: rejected invalid IPv4: $ip"; return 0; }
-        mask=$(_cidr_mask "${BASH_REMATCH[3]}") || { echo "relay: rejected invalid CIDR: ${BASH_REMATCH[3]}"; return 0; }
+        mask=$(_cidr_mask "$prefix") || { echo "relay: rejected invalid CIDR: $prefix"; return 0; }
         if [ "$GUARD_ACTIVE" -eq 1 ]; then
             printf 'ADDR4 %s %s\n' "$ip" "$mask" >&9 || true
         else

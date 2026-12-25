@@ -72,10 +72,12 @@ static CHAR       g_log_flush_buf[LOG_BUF_SIZE];
 static ULONG      g_log_buf_pos = 0;
 static ULONG      g_log_call_count = 0;
 
-/* Flush buffered log data to disk outside the spinlock (PASSIVE_LEVEL only). */
+/* Flush buffered log data to disk outside the spinlock.
+ * Note: never call KeGetCurrentIrql() — mingw-w64 inlines it as `mov %cr8,%rax`,
+ * which faults (STATUS_PRIVILEGED_INSTRUCTION) in Wine's user-mode winedevice. */
 static void drv_log_flush(void)
 {
-    if (!g_log_file || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (!g_log_file)
         return;
 
     KeWaitForSingleObject(&g_log_io_lock, Executive, KernelMode, FALSE, NULL);
