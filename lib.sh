@@ -240,9 +240,16 @@ scrub_ndis_driver() {
     grep -qa 'Services\\\\RvNetMP60' "$reg" || return 0
 
     # -w: -k only asks the server to quit, and it rewrites system.reg on its
-    # way out — over our edit, if we don't wait for it.
+    # way out — over our edit, if we don't wait for it. Bound the wait so a
+    # wedged wineserver cannot hang startup forever.
     wineserver -k 2>/dev/null || true
-    wineserver -w 2>/dev/null || true
+    if type _timeout >/dev/null 2>&1; then
+        _timeout 30 wineserver -w 2>/dev/null || true
+    elif command -v timeout >/dev/null 2>&1; then
+        timeout 30 wineserver -w 2>/dev/null || true
+    else
+        wineserver -w 2>/dev/null || true
+    fi
     if awk '/^\[/ { drop = ($0 ~ /Services\\\\RvNetMP60(\\\\|\])/) } !drop' "$reg" > "$reg.rvpn"; then
         mv "$reg.rvpn" "$reg"
         good "Removed poisoned RvNetMP60 driver service from the prefix (issue #12)"
@@ -591,7 +598,126 @@ dump_diagnostics() {
 # artifacts, wineprefix, stray processes). Distinct from sanity_checks() above,
 # which validates the *runtime* state of a live session. Honors $WINEPREFIX and
 # $BUILD_DIR if already set, else defaults to the repo-relative ./ paths.
+health_check_macos() {
+    local build="${BUILD_DIR:-./build}"
+    local data_dir="${RADMIN_DATA_DIR:-$HOME/Library/Application Support/radmin-vpn-macos}"
+    local prefix="${WINEPREFIX:-$data_dir/wineprefix}"
+    local wine_app="$data_dir/wine/Wine Devel.app"
+    local tap="${RVPN_TAP_DEV:-feth26}"
+
+    echo "=== Radmin VPN macOS Health Check ==="
+    echo
+
+    echo "Checking architecture & Rosetta 2..."
+    if [ "$(uname -m)" = "arm64" ]; then
+        if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            check_pass "Apple Silicon with Rosetta 2 installed"
+        else
+            check_fail "Rosetta 2 not installed (run: softwareupdate --install-rosetta --agree-to-license)"
+        fi
+    else
+        check_pass "Intel x86_64 Mac (no Rosetta needed)"
+    fi
+    echo
+
+    echo "Checking Wine installation..."
+    if [ -x "$wine_app/Contents/Resources/wine/bin/wine" ]; then
+        local wv wmaj
+        wv=$("$wine_app/Contents/Resources/wine/bin/wine" --version 2>/dev/null | head -n1 || echo "?")
+        check_pass "Bundled Wine installed: $wv ($wine_app)"
+        wmaj=$(printf '%s\n' "$wv" | sed -nE 's/^wine-([0-9]+).*/\1/p')
+        if [ "${wmaj:-0}" -ge 11 ] 2>/dev/null; then
+            check_pass "Wine version >= 11.0"
+        else
+            check_fail "Wine version < 11.0 (required: >= 11.0)"
+        fi
+        local dll="$wine_app/Contents/Resources/wine/lib/wine/x86_64-windows/wow64cpu.dll"
+        if [ -f "$build/wow64cpu.dll" ] && cmp -s "$build/wow64cpu.dll" "$dll" 2>/dev/null; then
+            check_pass "Rosetta-safe wow64cpu.dll installed in Wine"
+        else
+            check_warn "wow64cpu.dll in Wine differs from $build/wow64cpu.dll (run_macos.sh will patch it)"
+        fi
+    elif command -v wine >/dev/null 2>&1; then
+        check_warn "No bundled Wine yet (will be downloaded on first run); system wine: $(wine --version 2>/dev/null | head -n1)"
+    else
+        check_warn "Wine not provisioned yet (run_macos.sh downloads Wine 11.18 automatically on first run)"
+    fi
+    echo
+
+    echo "Checking build tools (only needed for building from source)..."
+    command -v clang >/dev/null 2>&1 \
+        && check_pass "clang found" || check_warn "clang not found (xcode-select --install)"
+    command -v i686-w64-mingw32-gcc >/dev/null 2>&1 \
+        && check_pass "i686-w64-mingw32-gcc found" \
+        || check_warn "i686-w64-mingw32-gcc not found (brew install mingw-w64)"
+    command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
+        && check_pass "x86_64-w64-mingw32-gcc found" \
+        || check_warn "x86_64-w64-mingw32-gcc not found (brew install mingw-w64)"
+    echo
+
+    echo "Checking build artifacts..."
+    if [ -d "$build" ]; then
+        check_pass "Build directory exists ($build)"
+        local f
+        for f in tap_bridge rvpnnetmp.sys adapter_hook.dll rvpn_launcher.exe netsh.exe netsh64.exe drvinst.exe wow64cpu.dll; do
+            [ -f "$build/$f" ] && check_pass "$f built" || check_fail "$f missing (run 'make -f Makefile.macos')"
+        done
+    else
+        check_fail "Build directory not found (run 'make -f Makefile.macos' or use a release archive)"
+    fi
+    echo
+
+    echo "Checking default route (competing VPN/proxy check)..."
+    local uplink
+    uplink=$(route -n get 1.1.1.1 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
+    if [ -z "$uplink" ]; then
+        check_warn "No default route detected"
+    elif [[ "$uplink" == utun* ]]; then
+        check_warn "Default route goes through $uplink (another VPN/proxy) — may block direct Radmin connections"
+    else
+        check_pass "Default route via $uplink"
+    fi
+    echo
+
+    echo "Checking sudo access..."
+    if sudo -n true 2>/dev/null; then
+        check_pass "Sudo access available (cached)"
+    else
+        check_warn "Sudo will prompt for password when run_macos.sh starts"
+    fi
+    echo
+
+    echo "Checking wineprefix..."
+    if [ -d "$prefix" ]; then
+        check_pass "wineprefix exists ($prefix)"
+        [ -f "$prefix/drive_c/Program Files (x86)/Radmin VPN/RvControlSvc.exe" ] \
+            && check_pass "Radmin VPN installed" \
+            || check_warn "Radmin VPN not installed in wineprefix yet"
+    else
+        check_warn "wineprefix not found (will be created on first run)"
+    fi
+    echo
+
+    echo "Checking for running Radmin VPN processes & feth..."
+    pgrep -f "RvControlSvc.exe" >/dev/null 2>&1 \
+        && check_warn "RvControlSvc.exe is running" || check_pass "No RvControlSvc.exe process found"
+    pgrep -x "tap_bridge" >/dev/null 2>&1 \
+        && check_warn "tap_bridge is running" || check_pass "No tap_bridge process found"
+    if ifconfig "$tap" >/dev/null 2>&1; then
+        check_warn "$tap interface currently exists"
+    else
+        check_pass "No stale $tap interface (normal when stopped)"
+    fi
+    echo
+
+    echo "=== Health Check Complete ==="
+}
+
 health_check() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        health_check_macos
+        return $?
+    fi
     local build="${BUILD_DIR:-./build}"
     local prefix="${WINEPREFIX:-./wineprefix}"
 

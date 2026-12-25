@@ -46,6 +46,32 @@ static const WCHAR *tap_desc(void)
     return name;
 }
 
+static const char *tap_desc_a(void)
+{
+    static char name[64];
+    static BOOL init = FALSE;
+    if (!init) {
+        DWORD n = GetEnvironmentVariableA("RVPN_TAP_NAME", name, 64);
+        if (n == 0 || n >= 64)
+            lstrcpynA(name, "radminvpn0", sizeof(name));
+        init = TRUE;
+    }
+    return name;
+}
+
+static BOOL allow_cgnat_uplink(void)
+{
+    static BOOL init = FALSE;
+    static BOOL allow = FALSE;
+    if (!init) {
+        char val[16];
+        DWORD n = GetEnvironmentVariableA("RVPN_ALLOW_CGNAT", val, sizeof(val));
+        allow = (n > 0 && val[0] == '1');
+        init = TRUE;
+    }
+    return allow;
+}
+
 /* ====== Logging ====== */
 
 static void dbg(const char *msg)
@@ -305,6 +331,27 @@ static void install_release_guard(void)
     }
     g_rvbase = (BYTE *)base;
 
+    /* Bounds-check hardcoded RVAs against the loaded PE's SizeOfImage before
+     * touching anything, so a very different binary never faults during init. */
+    {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+            dbg("task-guard: invalid DOS header, skip");
+            return;
+        }
+        PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((BYTE *)base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) {
+            dbg("task-guard: invalid NT header, skip");
+            return;
+        }
+        DWORD img_size = nt->OptionalHeader.SizeOfImage;
+        if (GETINETWORK_RVA + 3 > img_size || DISPATCH_RVA + 6 > img_size ||
+            FREE_RVA + 1 > img_size || COUNTER_RVA + 4 > img_size) {
+            dbg("task-guard: RVAs outside SizeOfImage -- wrong RvControlSvc, skip");
+            return;
+        }
+    }
+
     /* PRIMARY FIX -- neutralise rvpn::GetINetwork (sub_467D00, +0x67D00). It
      * caches a Wine netprofm INetwork at CSetupAdapter+0x1D8; Wine frees that
      * object on network changes ("netprofm: no support for detecting network
@@ -386,7 +433,7 @@ static BOOL is_uplink_v4(DWORD s_addr_net)
     if (h == 0) return FALSE;
     if ((h & 0xFF000000u) == 0x7F000000u) return FALSE;   /* 127.0.0.0/8   */
     if ((h & 0xFFFF0000u) == 0xA9FE0000u) return FALSE;   /* 169.254.0.0/16 */
-    if ((h & 0xFFC00000u) == 0x64400000u) return FALSE;   /* 100.64.0.0/10  */
+    if (!allow_cgnat_uplink() && (h & 0xFFC00000u) == 0x64400000u) return FALSE; /* 100.64.0.0/10 */
     return TRUE;
 }
 
@@ -548,8 +595,14 @@ static ULONG WINAPI hook_GetAdaptersInfo(PIP_ADAPTER_INFO Info, PULONG Size)
     }
 
     int hidden = 0;
+    const char *tap_a = tap_desc_a();
     for (PIP_ADAPTER_INFO cur = Info; cur; cur = cur->Next) {
-        if (cur->Index == best || (g_tap_ifindex && cur->Index == g_tap_ifindex))
+        BOOL is_tap = (g_tap_ifindex && cur->Index == g_tap_ifindex) ||
+                      _stricmp(cur->AdapterName, tap_a) == 0 ||
+                      _stricmp(cur->Description, tap_a) == 0;
+        if (is_tap && !g_tap_ifindex)
+            g_tap_ifindex = cur->Index;
+        if (cur->Index == best || is_tap)
             continue;
         /* Blank the address chain -> contributes nothing (gatherer skips 0.0.0.0). */
         strcpy(cur->IpAddressList.IpAddress.String, "0.0.0.0");
@@ -591,9 +644,11 @@ static ULONG WINAPI hook_GetAdaptersInfo(PIP_ADAPTER_INFO Info, PULONG Size)
 #define WS2_ORD_GETHOSTBYNAME 52          /* WS2_32.dll ordinal (verified) */
 #define ALLOWED_MAX           32
 
-static DWORD g_allowed_v4[ALLOWED_MAX];   /* in_addr.s_addr, network byte order */
-static int   g_allowed_n     = 0;
-static BOOL  g_allowed_valid = FALSE;
+struct allowed_v4_set {
+    DWORD ips[ALLOWED_MAX];   /* in_addr.s_addr, network byte order */
+    int   n;
+    BOOL  valid;
+};
 
 static struct hostent *(WINAPI *real_gethostbyname)(const char *) = NULL;
 static int (WINAPI *real_getaddrinfo)(const char *, const char *,
@@ -607,23 +662,19 @@ static BOOL is_cgnat(DWORD s_addr_net)
     return (ntohl(s_addr_net) & 0xFFC00000u) == 0x64400000u;
 }
 
-static BOOL in_allowed_v4(DWORD s_addr_net)
+static BOOL in_allowed_v4(const struct allowed_v4_set *set, DWORD s_addr_net)
 {
-    for (int i = 0; i < g_allowed_n; i++)
-        if (g_allowed_v4[i] == s_addr_net) return TRUE;
+    for (int i = 0; i < set->n; i++)
+        if (set->ips[i] == s_addr_net) return TRUE;
     return FALSE;
 }
 
-/* Rebuild g_allowed_v4 = IPv4 of {default-route iface, TAP}. Recomputed per hook
- * entry (cheap; keeps up with tailscale-up-mid-session). Any uncertainty leaves
- * g_allowed_valid = FALSE so every caller passes through untouched.
- * Bails: no real GAA yet, no default route, uplink not enumerated, uplink has no
- * IPv4, or the uplink's IPv4 is CGNAT (overlay hijacked the default route —
- * refuse to commit to an unreachable path). Uses the REAL GAA (no recursion). */
-static void build_allowed_v4(void)
+/* Populate stack-local allowed_v4_set = IPv4 of {default-route iface, TAP}.
+ * Thread-safe (no shared mutable globals). Any uncertainty leaves set->valid = FALSE. */
+static void build_allowed_v4(struct allowed_v4_set *set)
 {
-    g_allowed_valid = FALSE;
-    g_allowed_n = 0;
+    set->valid = FALSE;
+    set->n = 0;
 
     if (!real_GetAdaptersAddresses) return;
     DWORD uplink = default_route_ifindex();
@@ -641,23 +692,24 @@ static void build_allowed_v4(void)
     }
     if (r != ERROR_SUCCESS) { free(buf); return; }
 
+    DWORD tap_idx = g_tap_ifindex;
     BOOL uplink_has_v4 = FALSE;
     for (IP_ADAPTER_ADDRESSES *a = buf; a; a = a->Next) {
-        if (a->IfIndex != uplink && a->IfIndex != g_tap_ifindex) continue;
+        if (a->IfIndex != uplink && (!tap_idx || a->IfIndex != tap_idx)) continue;
         for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
             if (!u->Address.lpSockaddr ||
                 u->Address.lpSockaddr->sa_family != AF_INET) continue;
             DWORD ip = ((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr.s_addr;
             if (a->IfIndex == uplink) {
                 uplink_has_v4 = TRUE;
-                if (is_cgnat(ip)) { free(buf); return; }   /* overlay-as-default */
+                if (!allow_cgnat_uplink() && is_cgnat(ip)) { free(buf); return; }
             }
-            if (g_allowed_n < ALLOWED_MAX) g_allowed_v4[g_allowed_n++] = ip;
+            if (set->n < ALLOWED_MAX) set->ips[set->n++] = ip;
         }
     }
     free(buf);
     if (!uplink_has_v4) return;
-    g_allowed_valid = TRUE;
+    set->valid = TRUE;
 }
 
 /* lowercase + strip trailing dots into a bounded buffer */
@@ -722,8 +774,9 @@ static struct hostent *WINAPI hook_gethostbyname(const char *name)
      * The real caller (FUN_1004b760) checks h_addr_list[0] == NULL and skips, so an
      * empty list is safe; advertising zero host candidates just falls back to the
      * relay path, which is what we want. See the policy note above. */
-    build_allowed_v4();
-    if (!g_allowed_valid) {
+    struct allowed_v4_set allowed;
+    build_allowed_v4(&allowed);
+    if (!allowed.valid) {
         h->h_addr_list[0] = NULL;
         dbg("filter(gethostbyname): allow-set unavailable -> emptied local candidates");
         return h;
@@ -732,14 +785,14 @@ static struct hostent *WINAPI hook_gethostbyname(const char *name)
     char **rd = h->h_addr_list, **wr = h->h_addr_list;
     int kept = 0, dropped = 0;
     for (; *rd; rd++) {
-        if (in_allowed_v4(*(DWORD *)*rd)) { *wr++ = *rd; kept++; }
+        if (in_allowed_v4(&allowed, *(DWORD *)*rd)) { *wr++ = *rd; kept++; }
         else dropped++;
     }
     *wr = NULL;
     {
         char b[96];
         snprintf(b, sizeof b, "filter(gethostbyname): kept %d, dropped %d (allow-set=%d)",
-                 kept, dropped, g_allowed_n);
+                 kept, dropped, allowed.n);
         dbg(b);
     }
     return h;
@@ -758,15 +811,16 @@ static int WINAPI hook_getaddrinfo(const char *node, const char *service,
         dbg(b);
     }
     if (!local) return rc;                          /* protects server lookups */
-    build_allowed_v4();
-    if (!g_allowed_valid) return rc;
+    struct allowed_v4_set allowed;
+    build_allowed_v4(&allowed);
+    if (!allowed.valid) return rc;
 
     /* Count allowed AF_INET survivors; if none, pass through (never return
      * success with *res == NULL — the getaddrinfo contract callers rely on). */
     int keep = 0;
     for (struct addrinfo *c = *res; c; c = c->ai_next)
         if (c->ai_family == AF_INET && c->ai_addr &&
-            in_allowed_v4(((struct sockaddr_in *)c->ai_addr)->sin_addr.s_addr))
+            in_allowed_v4(&allowed, ((struct sockaddr_in *)c->ai_addr)->sin_addr.s_addr))
             keep++;
     if (keep == 0) return rc;
 
@@ -776,7 +830,7 @@ static int WINAPI hook_getaddrinfo(const char *node, const char *service,
     int dropped = 0;
     while (cur) {
         BOOL ok = (cur->ai_family == AF_INET && cur->ai_addr &&
-                   in_allowed_v4(((struct sockaddr_in *)cur->ai_addr)->sin_addr.s_addr));
+                   in_allowed_v4(&allowed, ((struct sockaddr_in *)cur->ai_addr)->sin_addr.s_addr));
         struct addrinfo *next = cur->ai_next;
         if (ok) {
             prev = cur;
@@ -825,6 +879,36 @@ static BOOL is_private_v4(DWORD s_addr_net)
     return FALSE;
 }
 
+/* Same private check for IPv6: loopback ::1, link-local fe80::/10,
+ * site-local fec0::/10, and ULA fc00::/7 (covers Radmin's fdfd::/16).
+ * Critical on macOS where rvpn_dnsfix.so is not used. */
+static BOOL is_private_v6(const struct in6_addr *a)
+{
+    const BYTE *b = a->s6_addr;
+    /* ::1 loopback */
+    {
+        int z = 1;
+        for (int i = 0; i < 15; i++) if (b[i] != 0) { z = 0; break; }
+        if (z && b[15] == 1) return TRUE;
+    }
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return TRUE; /* fe80::/10 link-local */
+    if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0) return TRUE; /* fec0::/10 site-local */
+    if ((b[0] & 0xFE) == 0xFC) return TRUE;                 /* fc00::/7  ULA        */
+    return FALSE;
+}
+
+static void format_v6_numeric(const struct sockaddr_in6 *si6, char *out, size_t outsz)
+{
+    const BYTE *b = si6->sin6_addr.s6_addr;
+    int n = snprintf(out, outsz, "%x:%x:%x:%x:%x:%x:%x:%x",
+                     ((unsigned)b[0] << 8) | b[1], ((unsigned)b[2] << 8) | b[3],
+                     ((unsigned)b[4] << 8) | b[5], ((unsigned)b[6] << 8) | b[7],
+                     ((unsigned)b[8] << 8) | b[9], ((unsigned)b[10] << 8) | b[11],
+                     ((unsigned)b[12] << 8) | b[13], ((unsigned)b[14] << 8) | b[15]);
+    if (si6->sin6_scope_id && n > 0 && (size_t)n < outsz)
+        snprintf(out + n, outsz - (size_t)n, "%%%lu", (unsigned long)si6->sin6_scope_id);
+}
+
 static int WSAAPI hook_getnameinfo(const SOCKADDR *sa, socklen_t salen,
     PCHAR host, DWORD hostlen, PCHAR serv, DWORD servlen, INT flags)
 {
@@ -851,6 +935,23 @@ static int WSAAPI hook_getnameinfo(const SOCKADDR *sa, socklen_t salen,
           snprintf(b, sizeof b, "getnameinfo: passthrough %s",
                    inet_ntoa(si->sin_addr));
           dbg(b); }
+    } else if (sa && sa->sa_family == AF_INET6 &&
+               salen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *si6 = (const struct sockaddr_in6 *)sa;
+        if (is_private_v6(&si6->sin6_addr)) {
+            char ip[64];
+            format_v6_numeric(si6, ip, sizeof ip);
+            if (host && hostlen) lstrcpynA(host, ip, hostlen);
+            if (serv && servlen) {
+                char pb[8];
+                snprintf(pb, sizeof pb, "%u", (unsigned)ntohs(si6->sin6_port));
+                lstrcpynA(serv, pb, servlen);
+            }
+            { char b[96];
+              snprintf(b, sizeof b, "getnameinfo: short-circuit v6 PTR %s", ip);
+              dbg(b); }
+            return 0;
+        }
     }
     return real_getnameinfo
         ? real_getnameinfo(sa, salen, host, hostlen, serv, servlen, flags)
@@ -883,6 +984,15 @@ typedef int (WSAAPI *gni_w_t)(const SOCKADDR *, socklen_t,
 
 static gni_w_t real_GetNameInfoW = NULL;
 
+static void copy_ascii_to_wide(const char *src, PWCHAR dst, DWORD dstlen)
+{
+    if (!dst || dstlen == 0) return;
+    DWORD i = 0;
+    for (; src[i] && i + 1 < dstlen; i++)
+        dst[i] = (WCHAR)(unsigned char)src[i];
+    dst[i] = L'\0';
+}
+
 static int WSAAPI hook_GetNameInfoW(const SOCKADDR *sa, socklen_t salen,
     PWCHAR host, DWORD hostlen, PWCHAR serv, DWORD servlen, INT flags)
 {
@@ -893,10 +1003,8 @@ static int WSAAPI hook_GetNameInfoW(const SOCKADDR *sa, socklen_t salen,
             char ip[16], pb[8];
             lstrcpynA(ip, inet_ntoa(si->sin_addr), sizeof ip);
             snprintf(pb, sizeof pb, "%u", (unsigned)ntohs(si->sin_port));
-            if (host && hostlen)
-                MultiByteToWideChar(CP_ACP, 0, ip, -1, host, hostlen);
-            if (serv && servlen)
-                MultiByteToWideChar(CP_ACP, 0, pb, -1, serv, servlen);
+            copy_ascii_to_wide(ip, host, hostlen);
+            copy_ascii_to_wide(pb, serv, servlen);
             { char b[80];
               snprintf(b, sizeof b, "GetNameInfoW: short-circuit PTR %s", ip);
               dbg(b); }
@@ -906,6 +1014,20 @@ static int WSAAPI hook_GetNameInfoW(const SOCKADDR *sa, socklen_t salen,
           snprintf(b, sizeof b, "GetNameInfoW: passthrough %s",
                    inet_ntoa(si->sin_addr));
           dbg(b); }
+    } else if (sa && sa->sa_family == AF_INET6 &&
+               salen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *si6 = (const struct sockaddr_in6 *)sa;
+        if (is_private_v6(&si6->sin6_addr)) {
+            char ip[64], pb[8];
+            format_v6_numeric(si6, ip, sizeof ip);
+            snprintf(pb, sizeof pb, "%u", (unsigned)ntohs(si6->sin6_port));
+            copy_ascii_to_wide(ip, host, hostlen);
+            copy_ascii_to_wide(pb, serv, servlen);
+            { char b[96];
+              snprintf(b, sizeof b, "GetNameInfoW: short-circuit v6 PTR %s", ip);
+              dbg(b); }
+            return 0;
+        }
     }
     return real_GetNameInfoW
         ? real_GetNameInfoW(sa, salen, host, hostlen, serv, servlen, flags)
@@ -954,10 +1076,10 @@ static FARPROC perf_fill_in(const char *name)
 {
     if (strcmp(name, "PerfIncrementULongCounterValue") == 0 ||
         strcmp(name, "PerfDecrementULongCounterValue") == 0)
-        return (FARPROC)perf_stub_ul;
+        return (FARPROC)(void *)perf_stub_ul;
     if (strcmp(name, "PerfIncrementULongLongCounterValue") == 0 ||
         strcmp(name, "PerfDecrementULongLongCounterValue") == 0)
-        return (FARPROC)perf_stub_ull;
+        return (FARPROC)(void *)perf_stub_ull;
     return NULL;
 }
 
@@ -989,14 +1111,14 @@ static FARPROC WINAPI hook_GetProcAddress(HMODULE mod, LPCSTR name)
         return p;
 
     if (strcmp(name, "GetNameInfoW") == 0) {
-        real_GetNameInfoW = (gni_w_t)p;
+        real_GetNameInfoW = (gni_w_t)(void *)p;
         dbg("GetProcAddress: handed out hooked GetNameInfoW");
-        return (FARPROC)hook_GetNameInfoW;
+        return (FARPROC)(void *)hook_GetNameInfoW;
     }
     if (strcmp(name, "getnameinfo") == 0) {
-        real_getnameinfo = (gni_a_t)p;
+        real_getnameinfo = (gni_a_t)(void *)p;
         dbg("GetProcAddress: handed out hooked getnameinfo");
-        return (FARPROC)hook_getnameinfo;
+        return (FARPROC)(void *)hook_getnameinfo;
     }
     return p;
 }
@@ -1039,6 +1161,8 @@ static BOOL hook_import(HMODULE mod, const char *dll, const char *fn, WORD ord,
     for (PIMAGE_IMPORT_DESCRIPTOR imp =
             (PIMAGE_IMPORT_DESCRIPTOR)((BYTE *)mod + rva); imp->Name; imp++) {
         if (_stricmp((char *)mod + imp->Name, dll) != 0)
+            continue;
+        if (!imp->OriginalFirstThunk || !imp->FirstThunk)
             continue;
         PIMAGE_THUNK_DATA orig  = (PIMAGE_THUNK_DATA)((BYTE *)mod + imp->OriginalFirstThunk);
         PIMAGE_THUNK_DATA thunk = (PIMAGE_THUNK_DATA)((BYTE *)mod + imp->FirstThunk);
@@ -1172,11 +1296,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH) {
         dbg("adapter_hook.dll loaded");
 
-        /* Resolve the TAP name now, under the loader lock and before any hook
-         * exists: tap_desc()'s lazy init is not thread-safe, and the service
+        /* Resolve the TAP name and config now, under the loader lock and before
+         * any hook exists: lazy init is not thread-safe, and the service
          * enumerates adapters from several threads. */
         {
             char nb[96];
+            (void)tap_desc_a();
+            (void)allow_cgnat_uplink();
             snprintf(nb, sizeof(nb), "TAP interface name: %ls", tap_desc());
             dbg(nb);
         }

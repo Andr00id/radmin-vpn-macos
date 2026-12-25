@@ -47,6 +47,10 @@ typedef struct _DEVICE_EXTENSION {
     LONG    IoctlCount;
     LONG    StatusCount;
     ULONG   SetupMode;       /* Set by SETUP IOCTL (0x22801c), controls TLV format */
+    KMUTEX  InitLock;        /* serializes one-time MAC/FIFO/RX-thread init */
+    KMUTEX  FifoD2B_High_Lock; /* serializes writes > PIPE_BUF (512B on macOS) */
+    KMUTEX  FifoD2B_Low_Lock;  /* serializes writes > PIPE_BUF (512B on macOS) */
+    PVOID   RxThreadObj;     /* referenced RX thread object for clean Unload */
     HANDLE  FifoB2D;         /* bridge→driver (read incoming frames) */
     HANDLE  FifoD2B;         /* legacy single pipe — kept unused for compat */
     HANDLE  FifoD2B_High;    /* driver→bridge high priority (TCP/ICMP/unicast UDP) */
@@ -60,39 +64,66 @@ static PDEVICE_OBJECT g_DeviceObject = NULL;
 
 #define LOG_BUF_SIZE 4096
 
-static HANDLE  g_log_file = NULL;
+static HANDLE     g_log_file = NULL;
 static KSPIN_LOCK g_log_lock;
-static CHAR    g_log_buf[LOG_BUF_SIZE];
-static ULONG   g_log_buf_pos = 0;
-static ULONG   g_log_call_count = 0;
+static KMUTEX     g_log_io_lock;
+static CHAR       g_log_buf[LOG_BUF_SIZE];
+static CHAR       g_log_flush_buf[LOG_BUF_SIZE];
+static ULONG      g_log_buf_pos = 0;
+static ULONG      g_log_call_count = 0;
 
-/* Flush buffered log data to disk. Caller must hold g_log_lock. */
-static void drv_log_flush_locked(void)
+/* Flush buffered log data to disk outside the spinlock (PASSIVE_LEVEL only). */
+static void drv_log_flush(void)
 {
-    if (!g_log_file || g_log_buf_pos == 0)
+    if (!g_log_file || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
 
-    IO_STATUS_BLOCK iosb;
-    ZwWriteFile(g_log_file, NULL, NULL, NULL, &iosb,
-                g_log_buf, g_log_buf_pos, NULL, NULL);
-    g_log_buf_pos = 0;
+    KeWaitForSingleObject(&g_log_io_lock, Executive, KernelMode, FALSE, NULL);
+
+    KIRQL oldIrql;
+    ULONG toWrite = 0;
+    KeAcquireSpinLock(&g_log_lock, &oldIrql);
+    if (g_log_buf_pos > 0) {
+        toWrite = g_log_buf_pos;
+        RtlCopyMemory(g_log_flush_buf, g_log_buf, toWrite);
+        g_log_buf_pos = 0;
+    }
+    KeReleaseSpinLock(&g_log_lock, oldIrql);
+
+    if (toWrite > 0) {
+        IO_STATUS_BLOCK iosb;
+        ZwWriteFile(g_log_file, NULL, NULL, NULL, &iosb,
+                    g_log_flush_buf, toWrite, NULL, NULL);
+    }
+
+    KeReleaseMutex(&g_log_io_lock, FALSE);
 }
 
 static void drv_log(const char *msg)
 {
-    if (!g_log_file)
+    if (!g_log_file || !msg)
         return;
 
     ULONG msgLen = 0;
     const char *p = msg;
     while (*p++) msgLen++;
+    if (msgLen > LOG_BUF_SIZE - 2)
+        msgLen = LOG_BUF_SIZE - 2;
 
+    BOOLEAN needFlush = FALSE;
     KIRQL oldIrql;
     KeAcquireSpinLock(&g_log_lock, &oldIrql);
 
-    /* Flush first if this message (+ CRLF) would overflow the buffer */
-    if (g_log_buf_pos + msgLen + 2 > LOG_BUF_SIZE)
-        drv_log_flush_locked();
+    /* If appending would overflow, flush first (if PASSIVE_LEVEL) or drop oldest */
+    if (g_log_buf_pos + msgLen + 2 > LOG_BUF_SIZE) {
+        if (oldIrql == PASSIVE_LEVEL) {
+            KeReleaseSpinLock(&g_log_lock, oldIrql);
+            drv_log_flush();
+            KeAcquireSpinLock(&g_log_lock, &oldIrql);
+        }
+        if (g_log_buf_pos + msgLen + 2 > LOG_BUF_SIZE)
+            g_log_buf_pos = 0;
+    }
 
     RtlCopyMemory(g_log_buf + g_log_buf_pos, msg, msgLen);
     g_log_buf_pos += msgLen;
@@ -100,12 +131,15 @@ static void drv_log(const char *msg)
     g_log_buf_pos += 2;
 
     /* Flush every 8 calls so data reaches disk even if we crash before the
-     * buffer fills.  Keeping a counter avoids a ZwWriteFile on every call
+     * buffer fills. Keeping a counter avoids a ZwWriteFile on every call
      * while still giving good coverage for a 4 KB buffer. */
     if (++g_log_call_count % 8 == 0)
-        drv_log_flush_locked();
+        needFlush = TRUE;
 
     KeReleaseSpinLock(&g_log_lock, oldIrql);
+
+    if (needFlush)
+        drv_log_flush();
 }
 
 static void hex32(char *out, ULONG val)
@@ -227,7 +261,7 @@ static int classify_high_priority(const UCHAR *frame, USHORT len)
         return 0;
     }
 
-    return 0;  /* non-IP or ARP → low priority */
+    return 0;  /* non-IP / other → low priority */
 }
 
 static volatile LONG g_icmp_rx = 0;   /* TAP → service (outbound ICMP) */
@@ -242,8 +276,9 @@ static volatile LONG g_icmp_tx = 0;   /* service → TAP (inbound ICMP) */
 #define RX_FRAME_MAX 1600
 
 typedef struct _RX_RING {
-    volatile ULONG write_idx;
-    volatile ULONG read_idx;
+    KSPIN_LOCK lock;
+    ULONG write_idx;
+    ULONG read_idx;
     struct {
         USHORT len;
         UCHAR  data[RX_FRAME_MAX];
@@ -282,7 +317,7 @@ static struct {
  * by an atomic pointer swap. */
 #define PEER_ROUTES_INITIAL 16
 #define PEER_ROUTES_MAX     4096
-#define PEER_ROUTES_TAG     'rPvR'  /* "RvPr" backwards: pool tags are printed LE */
+#define PEER_ROUTES_TAG     0x72507652u  /* 'rPvR' ("RvPr" LE) without -Wmultichar */
 
 typedef struct _PEER_ROUTE {
     PFILE_OBJECT fo;
@@ -424,25 +459,69 @@ static void complete_read_irp(PIRP irp, const UCHAR *frame, USHORT frameLen)
 
 /* ============ RX thread ============ */
 
-/* Read exactly n bytes from the FIFO, looping over partial reads.
- * The FIFO is a blocking pipe: a single read() returns as soon as >=1 byte is
- * available, NOT the full count — so under high packet influx a lone ZwReadFile
- * routinely comes back short. Treating that as fatal (the old code did) killed
- * the RX thread and left RvControlSvc waiting on overlapped reads that never
- * complete ("service online but loses the driver"). Loop until all n bytes are
- * in; only a hard error or writer-closed (0 bytes) ends the stream. */
+/* Buffered FIFO reader: pulls up to 16 KiB per ZwReadFile so we don't pay two
+ * Wine/Rosetta NT-to-Unix transitions per packet (2B length + frame body).
+ * Accessed exclusively by the single rx_thread_proc instance. */
+#define RX_STREAM_BUF_SIZE 16384
+static UCHAR g_rx_stream_buf[RX_STREAM_BUF_SIZE];
+static ULONG g_rx_stream_pos = 0;
+static ULONG g_rx_stream_end = 0;
+
+/* Read exactly n bytes from the FIFO, looping over partial reads. */
 static NTSTATUS fifo_read_exact(HANDLE fifo, void *buf, ULONG n)
 {
-    IO_STATUS_BLOCK iosb;
+    UCHAR *dst = (UCHAR *)buf;
     ULONG got = 0;
     while (got < n) {
+        if (g_rx_stream_pos < g_rx_stream_end) {
+            ULONG avail = g_rx_stream_end - g_rx_stream_pos;
+            ULONG take = (n - got < avail) ? (n - got) : avail;
+            RtlCopyMemory(dst + got, g_rx_stream_buf + g_rx_stream_pos, take);
+            g_rx_stream_pos += take;
+            got += take;
+            continue;
+        }
+        IO_STATUS_BLOCK iosb;
+        RtlZeroMemory(&iosb, sizeof(iosb));
         NTSTATUS st = ZwReadFile(fifo, NULL, NULL, NULL, &iosb,
-                                 (UCHAR *)buf + got, n - got, NULL, NULL);
+                                 g_rx_stream_buf, RX_STREAM_BUF_SIZE, NULL, NULL);
         if (!NT_SUCCESS(st)) return st;
         if (iosb.Information == 0) return STATUS_END_OF_FILE;  /* writer closed */
-        got += (ULONG)iosb.Information;
+        g_rx_stream_pos = 0;
+        g_rx_stream_end = (ULONG)iosb.Information;
     }
     return STATUS_SUCCESS;
+}
+
+/* Write exactly n bytes to a D2B FIFO under its per-FIFO mutex.
+ * On macOS PIPE_BUF is 512 bytes (< MTU 1500), so concurrent ZwWriteFile calls
+ * without a mutex can interleave mid-frame, and a short write would desync the
+ * [u16 len][frame] framing permanently. */
+static NTSTATUS fifo_write_exact(HANDLE fifo, PKMUTEX lock, const UCHAR *buf, ULONG n)
+{
+    if (!fifo || n == 0)
+        return STATUS_SUCCESS;
+
+    KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
+
+    ULONG done = 0;
+    NTSTATUS st = STATUS_SUCCESS;
+    while (done < n) {
+        IO_STATUS_BLOCK iosb;
+        RtlZeroMemory(&iosb, sizeof(iosb));
+        st = ZwWriteFile(fifo, NULL, NULL, NULL, &iosb,
+                         (PVOID)(buf + done), n - done, NULL, NULL);
+        if (!NT_SUCCESS(st))
+            break;
+        if (iosb.Information == 0) {
+            st = STATUS_PIPE_BROKEN;
+            break;
+        }
+        done += (ULONG)iosb.Information;
+    }
+
+    KeReleaseMutex(lock, FALSE);
+    return st;
 }
 
 /* ============ Cancel-safe IRP queue ============
@@ -546,11 +625,12 @@ static BOOLEAN rx_claim_irp(PIRP irp)
 static void __stdcall rx_thread_proc(PVOID context)
 {
     HANDLE fifo = (HANDLE)context;
-    IO_STATUS_BLOCK iosb;
     NTSTATUS st;
     LONG rx_count = 0;
     UCHAR frameBuf[RX_FRAME_MAX];
 
+    g_rx_stream_pos = 0;
+    g_rx_stream_end = 0;
     drv_log("RX thread started");
 
     while (1) {
@@ -570,12 +650,15 @@ static void __stdcall rx_thread_proc(PVOID context)
         if (frameLen == 0 || frameLen > RX_FRAME_MAX) {
             UCHAR drain[64];
             USHORT rem = frameLen;
+            NTSTATUS dst = STATUS_SUCCESS;
             while (rem > 0) {
                 USHORT chunk = rem > 64 ? 64 : rem;
-                ZwReadFile(fifo, NULL, NULL, NULL, &iosb, drain, chunk, NULL, NULL);
-                if (iosb.Information == 0) break;
-                rem -= (USHORT)iosb.Information;
+                dst = fifo_read_exact(fifo, drain, chunk);
+                if (!NT_SUCCESS(dst)) break;
+                rem -= chunk;
             }
+            if (!NT_SUCCESS(dst))
+                break;
             continue;
         }
 
@@ -711,32 +794,41 @@ static void __stdcall rx_thread_proc(PVOID context)
                     }
                 } else {
                     /* No route — drop */
+                    KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
                     static LONG ndrop = 0;
                     if (InterlockedIncrement(&ndrop) <= 3)
                         drv_log("RX no route");
-                    KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
                 }
                 continue;
             }
             KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
         }
 
-        /* No pending IRP — fall back to ring buffer */
-        ULONG widx = g_rx_ring.write_idx;
-        ULONG ridx = g_rx_ring.read_idx;
-        if (widx - ridx >= RX_RING_SIZE) {
-            InterlockedIncrement(&g_ring_dropped);
-            static LONG drops = 0;
-            if (InterlockedIncrement(&drops) <= 3)
-                drv_log("RX ring full, drop");
-            continue;
-        }
+        /* No pending IRP — fall back to ring buffer (spinlock-protected so
+         * concurrent DispatchRead callers cannot race read_idx past write_idx) */
+        {
+            KIRQL ringIrql;
+            BOOLEAN dropped = FALSE;
+            KeAcquireSpinLock(&g_rx_ring.lock, &ringIrql);
+            if ((ULONG)(g_rx_ring.write_idx - g_rx_ring.read_idx) >= RX_RING_SIZE) {
+                dropped = TRUE;
+            } else {
+                ULONG slot = g_rx_ring.write_idx % RX_RING_SIZE;
+                RtlCopyMemory(g_rx_ring.frames[slot].data, frameBuf, frameLen);
+                g_rx_ring.frames[slot].len = frameLen;
+                g_rx_ring.write_idx++;
+            }
+            KeReleaseSpinLock(&g_rx_ring.lock, ringIrql);
 
-        ULONG slot = widx % RX_RING_SIZE;
-        RtlCopyMemory(g_rx_ring.frames[slot].data, frameBuf, frameLen);
-        g_rx_ring.frames[slot].len = frameLen;
-        InterlockedIncrement((volatile LONG *)&g_rx_ring.write_idx);
-        InterlockedIncrement(&g_ring_enqueued);
+            if (dropped) {
+                InterlockedIncrement(&g_ring_dropped);
+                static LONG drops = 0;
+                if (InterlockedIncrement(&drops) <= 3)
+                    drv_log("RX ring full, drop");
+                continue;
+            }
+            InterlockedIncrement(&g_ring_enqueued);
+        }
     }
 
     /* Log diagnostic counters at exit */
@@ -806,17 +898,23 @@ static NTSTATUS NTAPI DispatchCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PDEVICE_EXTENSION ext = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     ext->Connected = TRUE;
 
+    KeWaitForSingleObject(&ext->InitLock, Executive, KernelMode, FALSE, NULL);
+
     load_adapter_mac();
 
     if (!ext->FifoB2D) {
         ext->FifoB2D = open_fifo(FIFO_B2D_PATH, FILE_READ_DATA);
         if (ext->FifoB2D) {
             drv_log("FIFO b2d opened");
-            HANDLE hThread;
+            HANDLE hThread = NULL;
             OBJECT_ATTRIBUTES oa2;
             InitializeObjectAttributes(&oa2, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
             if (NT_SUCCESS(PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, &oa2,
                                                  NULL, NULL, rx_thread_proc, ext->FifoB2D))) {
+                if (!NT_SUCCESS(ObReferenceObjectByHandle(hThread, SYNCHRONIZE, NULL,
+                                                          KernelMode, &ext->RxThreadObj, NULL))) {
+                    ext->RxThreadObj = NULL;
+                }
                 ZwClose(hThread);
                 drv_log("RX thread created");
             }
@@ -830,6 +928,8 @@ static NTSTATUS NTAPI DispatchCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         ext->FifoD2B_Low  = open_fifo(FIFO_D2B_LOW_PATH,  FILE_WRITE_DATA);
         if (ext->FifoD2B_Low) drv_log("FIFO d2b_low opened");
     }
+
+    KeReleaseMutex(&ext->InitLock, FALSE);
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
@@ -893,54 +993,60 @@ static NTSTATUS NTAPI DispatchCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fo = sp->FileObject;
 
-    /* Local cancel list lives on the stack (~2 KB) — well under the
-     * mingw chkstk threshold and avoids racing with the RX thread on
-     * the shared g_compact_picked[] static. */
-    PIRP cancel_local[IRP_QUEUE_SIZE];
-    LONG cancel_n = 0;
+    /* Cancel matching IRPs in small stack chunks (64 * 8B = 512B) so we stay
+     * well under the 4 KiB kernel stack chkstk threshold while never racing
+     * with the RX thread on g_compact_picked[]. */
+    PIRP cancel_local[64];
+    LONG total_cancelled = 0;
 
     if (fo) {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&g_irp_queue.Lock, &oldIrql);
+        for (;;) {
+            LONG cancel_n = 0;
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&g_irp_queue.Lock, &oldIrql);
 
-        LONG keep_n = 0;
-        for (LONG i = 0; i < g_irp_queue.Count; i++) {
-            LONG idx = (g_irp_queue.Head + i) % IRP_QUEUE_SIZE;
-            if (g_irp_queue.FileObjs[idx] == fo) {
-                if (cancel_n < IRP_QUEUE_SIZE)
+            LONG keep_n = 0;
+            for (LONG i = 0; i < g_irp_queue.Count; i++) {
+                LONG idx = (g_irp_queue.Head + i) % IRP_QUEUE_SIZE;
+                if (g_irp_queue.FileObjs[idx] == fo && cancel_n < 64) {
                     cancel_local[cancel_n++] = g_irp_queue.Irps[idx];
-            } else {
-                g_compact_keep_irps[keep_n] = g_irp_queue.Irps[idx];
-                g_compact_keep_fos[keep_n]  = g_irp_queue.FileObjs[idx];
-                keep_n++;
+                } else {
+                    g_compact_keep_irps[keep_n] = g_irp_queue.Irps[idx];
+                    g_compact_keep_fos[keep_n]  = g_irp_queue.FileObjs[idx];
+                    keep_n++;
+                }
             }
-        }
-        for (LONG i = 0; i < keep_n; i++) {
-            g_irp_queue.Irps[i]     = g_compact_keep_irps[i];
-            g_irp_queue.FileObjs[i] = g_compact_keep_fos[i];
-        }
-        g_irp_queue.Head  = 0;
-        g_irp_queue.Tail  = keep_n % IRP_QUEUE_SIZE;  /* wrap: keep_n can == IRP_QUEUE_SIZE */
-        g_irp_queue.Count = keep_n;
+            for (LONG i = 0; i < keep_n; i++) {
+                g_irp_queue.Irps[i]     = g_compact_keep_irps[i];
+                g_irp_queue.FileObjs[i] = g_compact_keep_fos[i];
+            }
+            g_irp_queue.Head  = 0;
+            g_irp_queue.Tail  = keep_n % IRP_QUEUE_SIZE;  /* wrap: keep_n can == IRP_QUEUE_SIZE */
+            g_irp_queue.Count = keep_n;
 
-        KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
+            KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
+
+            if (cancel_n == 0)
+                break;
+
+            for (LONG i = 0; i < cancel_n; i++) {
+                PIRP irp = cancel_local[i];
+                /* On handle close Wine may already have cancelled these via the cancel
+                 * routine. Claim ownership first; only complete the ones we win — the
+                 * rest the cancel routine completes. Prevents the double-completion UAF. */
+                if (rx_claim_irp(irp)) {
+                    irp->IoStatus.Status = STATUS_CANCELLED;
+                    irp->IoStatus.Information = 0;
+                    IoCompleteRequest(irp, IO_NO_INCREMENT);
+                }
+            }
+            total_cancelled += cancel_n;
+        }
     }
 
-    for (LONG i = 0; i < cancel_n; i++) {
-        PIRP irp = cancel_local[i];
-        /* On handle close Wine may already have cancelled these via the cancel
-         * routine. Claim ownership first; only complete the ones we win — the
-         * rest the cancel routine completes. Prevents the double-completion UAF. */
-        if (rx_claim_irp(irp)) {
-            irp->IoStatus.Status = STATUS_CANCELLED;
-            irp->IoStatus.Information = 0;
-            IoCompleteRequest(irp, IO_NO_INCREMENT);
-        }
-    }
-
-    if (cancel_n > 0) {
+    if (total_cancelled > 0) {
         char buf[48] = "CLEANUP cancel=";
-        hex32(buf + 15, (ULONG)cancel_n);
+        hex32(buf + 15, (ULONG)total_cancelled);
         buf[23] = 0;
         drv_log(buf);
     }
@@ -979,8 +1085,7 @@ static NTSTATUS NTAPI DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
         if (sc <= 3 || (sc % 500) == 0)
             drv_log("IOCTL STATUS poll");
     } else {
-        drv_log_ioctl(ioctl, inLen, outLen,
-                      (const UCHAR *)sysBuffer, inLen < outLen ? outLen : inLen);
+        drv_log_ioctl(ioctl, inLen, outLen, (const UCHAR *)sysBuffer, inLen);
     }
 
     switch (ioctl) {
@@ -1085,8 +1190,20 @@ static NTSTATUS NTAPI DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Ir
              * retry — the winner already made room. */
             for (;;) {
                 KeAcquireSpinLock(&g_irp_queue.Lock, &oldIrql);
+                /* Deduplicate: skip if (fo, mac) is already registered. */
+                BOOLEAN dup = FALSE;
                 for (LONG i = 0; i < g_peer_route_count; i++) {
-                    if (g_peer_routes[i].fo == NULL) { assigned = i; break; }
+                    if (g_peer_routes[i].fo == fo &&
+                        RtlCompareMemory(g_peer_routes[i].mac, sysBuffer, 6) == 6) {
+                        dup = TRUE;
+                        break;
+                    }
+                    if (assigned < 0 && g_peer_routes[i].fo == NULL)
+                        assigned = i;
+                }
+                if (dup) {
+                    KeReleaseSpinLock(&g_irp_queue.Lock, oldIrql);
+                    break;
                 }
                 if (assigned < 0 && g_peer_route_count < g_peer_routes_capacity)
                     assigned = g_peer_route_count++;
@@ -1192,59 +1309,74 @@ static NTSTATUS NTAPI DispatchRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    ULONG ridx = g_rx_ring.read_idx;
-
-    if (ridx < g_rx_ring.write_idx) {
-        /* Frames available — TLV-encode as many as fit in the buffer */
+    /* Check fallback RX ring under spinlock (prevents multi-consumer race). */
+    {
         PUCHAR outBuf = NULL;
-        if (Irp->MdlAddress)
-            outBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
-
-        if (!outBuf) {
-            Irp->IoStatus.Status = STATUS_SUCCESS;
-            Irp->IoStatus.Information = 0;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return STATUS_SUCCESS;
-        }
-
         PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
         ULONG bufLen = irpSp->Parameters.Read.Length;
         ULONG totalWritten = 0;
         ULONG framesReturned = 0;
+        ULONG headerSize = (ext->SetupMode >= 2) ? 8 : 4;
+        UCHAR tmpFrame[RX_FRAME_MAX];
 
-        while (ridx < g_rx_ring.write_idx) {
-            ULONG slot = ridx % RX_RING_SIZE;
-            USHORT frameLen = g_rx_ring.frames[slot].len;
+        for (;;) {
+            USHORT frameLen = 0;
+            KIRQL ringIrql;
+            KeAcquireSpinLock(&g_rx_ring.lock, &ringIrql);
+            if (g_rx_ring.read_idx != g_rx_ring.write_idx) {
+                ULONG slot = g_rx_ring.read_idx % RX_RING_SIZE;
+                USHORT candLen = g_rx_ring.frames[slot].len;
+                ULONG paddedLen = (candLen < ETH_FRAME_MIN) ? ETH_FRAME_MIN : (ULONG)candLen;
+                if (headerSize + paddedLen <= bufLen - totalWritten) {
+                    frameLen = candLen;
+                    RtlCopyMemory(tmpFrame, g_rx_ring.frames[slot].data, frameLen);
+                    g_rx_ring.read_idx++;
+                }
+            }
+            KeReleaseSpinLock(&g_rx_ring.lock, ringIrql);
+
+            if (frameLen == 0)
+                break;
+
+            if (!outBuf) {
+                if (Irp->MdlAddress)
+                    outBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+                if (!outBuf) {
+                    Irp->IoStatus.Status = STATUS_SUCCESS;
+                    Irp->IoStatus.Information = 0;
+                    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                    return STATUS_SUCCESS;
+                }
+            }
 
             ULONG written = tlv_encode_frame(outBuf + totalWritten,
                                               bufLen - totalWritten,
-                                              g_rx_ring.frames[slot].data,
-                                              frameLen, ext->SetupMode);
+                                              tmpFrame, frameLen, ext->SetupMode);
             if (written == 0)
-                break;  /* no more room */
+                break;
 
             totalWritten += written;
-            InterlockedIncrement((volatile LONG *)&g_rx_ring.read_idx);
             InterlockedIncrement(&g_ring_consumed);
-            ridx++;
             framesReturned++;
         }
 
-        static LONG read_ok = 0;
-        LONG rc = InterlockedIncrement(&read_ok);
-        if (rc <= 10 || (rc % 100) == 0) {
-            char buf[80] = "READ ring frames=";
-            hex32(buf + 17, (ULONG)framesReturned);
-            char *p = buf + 25;
-            *p++ = ' '; *p++ = 'b'; *p++ = '=';
-            hex32(p, totalWritten);
-            drv_log(buf);
-        }
+        if (framesReturned > 0) {
+            static LONG read_ok = 0;
+            LONG rc = InterlockedIncrement(&read_ok);
+            if (rc <= 10 || (rc % 100) == 0) {
+                char buf[80] = "READ ring frames=";
+                hex32(buf + 17, (ULONG)framesReturned);
+                char *p = buf + 25;
+                *p++ = ' '; *p++ = 'b'; *p++ = '=';
+                hex32(p, totalWritten);
+                drv_log(buf);
+            }
 
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        Irp->IoStatus.Information = totalWritten;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_SUCCESS;
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = totalWritten;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
     }
 
     /* Ring empty — queue IRP for async completion by RX thread.
@@ -1325,7 +1457,6 @@ static NTSTATUS NTAPI DispatchWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PDEVICE_EXTENSION ext = (PDEVICE_EXTENSION)DeviceObject->DeviceExtension;
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     ULONG length = irpSp->Parameters.Write.Length;
-    IO_STATUS_BLOCK iosb;
 
     if ((!ext->FifoD2B_High && !ext->FifoD2B_Low) || length == 0) {
         Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -1345,7 +1476,16 @@ static NTSTATUS NTAPI DispatchWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         return STATUS_SUCCESS;
     }
 
-    /* Parse TLV and relay each frame to FIFO */
+    /* Parse TLV and relay frames to FIFO, batching consecutive frames of the
+     * same priority to cut Wine/Rosetta syscalls. Each flush holds the target
+     * FIFO's mutex and uses fifo_write_exact so records > PIPE_BUF (512B on
+     * macOS) are never interleaved or partially written. */
+    #define WRITE_BATCH_MAX 3328   /* fits 2x (2 + RX_FRAME_MAX), stays < 4 KiB stack */
+    UCHAR batchBuf[WRITE_BATCH_MAX];
+    ULONG batchLen = 0;
+    HANDLE batchFifo = NULL;
+    PKMUTEX batchLock = NULL;
+
     ULONG offset = 0;
     ULONG mode = ext->SetupMode;
     LONG frameCount = 0;
@@ -1381,7 +1521,7 @@ static NTSTATUS NTAPI DispatchWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         if (frameLen == 0 || frameLen > RX_FRAME_MAX || offset + frameLen > length)
             break;
 
-        /* Log inbound ICMP (peer → Linux). Rate-limited to first 3 + every 100th. */
+        /* Log inbound ICMP (peer → host). Rate-limited to first 3 + every 100th. */
         if (is_ipv4_icmp(inBuf + offset, (USHORT)frameLen)) {
             LONG n = InterlockedIncrement(&g_icmp_tx);
             if (n <= 3 || (n % 100) == 0) {
@@ -1394,26 +1534,30 @@ static NTSTATUS NTAPI DispatchWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             }
         }
 
-        /* Write [u16 len][frame] atomically in a single write so the bridge
-         * always sees a complete unit or nothing (no partial-length race).
-         * Combined size: 2 + frameLen < PIPE_BUF (4096) → kernel guarantees
-         * atomicity. */
-        USHORT fifoLen = (USHORT)frameLen;
-        HANDLE fifo = classify_high_priority(inBuf + offset, (USHORT)frameLen)
-                       ? ext->FifoD2B_High
-                       : ext->FifoD2B_Low;
+        int is_high = classify_high_priority(inBuf + offset, (USHORT)frameLen);
+        HANDLE fifo = is_high ? ext->FifoD2B_High : ext->FifoD2B_Low;
+        PKMUTEX lock = is_high ? &ext->FifoD2B_High_Lock : &ext->FifoD2B_Low_Lock;
         if (fifo) {
-            UCHAR combined[2 + RX_FRAME_MAX];
-            combined[0] = (UCHAR)(fifoLen & 0xFF);
-            combined[1] = (UCHAR)(fifoLen >> 8);
-            RtlCopyMemory(combined + 2, inBuf + offset, frameLen);
-            ZwWriteFile(fifo, NULL, NULL, NULL, &iosb,
-                        combined, 2 + frameLen, NULL, NULL);
+            ULONG recLen = 2 + frameLen;
+            if (batchLen > 0 && (fifo != batchFifo || batchLen + recLen > WRITE_BATCH_MAX)) {
+                fifo_write_exact(batchFifo, batchLock, batchBuf, batchLen);
+                batchLen = 0;
+            }
+            batchFifo = fifo;
+            batchLock = lock;
+            USHORT fifoLen = (USHORT)frameLen;
+            batchBuf[batchLen]     = (UCHAR)(fifoLen & 0xFF);
+            batchBuf[batchLen + 1] = (UCHAR)(fifoLen >> 8);
+            RtlCopyMemory(batchBuf + batchLen + 2, inBuf + offset, frameLen);
+            batchLen += recLen;
         }
 
         offset += frameLen;
         frameCount++;
     }
+
+    if (batchLen > 0)
+        fifo_write_exact(batchFifo, batchLock, batchBuf, batchLen);
 
     static LONG write_ok = 0;
     LONG wc = InterlockedIncrement(&write_ok);
@@ -1461,7 +1605,19 @@ static VOID NTAPI Unload(PDRIVER_OBJECT DriverObject)
 
     if (DriverObject->DeviceObject) {
         PDEVICE_EXTENSION ext = (PDEVICE_EXTENSION)DriverObject->DeviceObject->DeviceExtension;
-        if (ext->FifoB2D)     ZwClose(ext->FifoB2D);
+        /* Close B2D FIFO first so rx_thread_proc wakes and exits before we
+         * free g_peer_routes or delete the device object (prevents UAF). */
+        if (ext->FifoB2D) {
+            ZwClose(ext->FifoB2D);
+            ext->FifoB2D = NULL;
+        }
+        if (ext->RxThreadObj) {
+            LARGE_INTEGER timeout;
+            timeout.QuadPart = -30000000LL; /* 3 seconds relative */
+            KeWaitForSingleObject(ext->RxThreadObj, Executive, KernelMode, FALSE, &timeout);
+            ObDereferenceObject(ext->RxThreadObj);
+            ext->RxThreadObj = NULL;
+        }
         if (ext->FifoD2B)     ZwClose(ext->FifoD2B);
         if (ext->FifoD2B_High) ZwClose(ext->FifoD2B_High);
         if (ext->FifoD2B_Low)  ZwClose(ext->FifoD2B_Low);
@@ -1475,12 +1631,7 @@ static VOID NTAPI Unload(PDRIVER_OBJECT DriverObject)
     }
 
     /* Flush and close log file */
-    {
-        KIRQL oldIrql;
-        KeAcquireSpinLock(&g_log_lock, &oldIrql);
-        drv_log_flush_locked();
-        KeReleaseSpinLock(&g_log_lock, oldIrql);
-    }
+    drv_log_flush();
     if (g_log_file) {
         ZwClose(g_log_file);
         g_log_file = NULL;
@@ -1514,10 +1665,18 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Registry
     deviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
 
     RtlZeroMemory(deviceObject->DeviceExtension, sizeof(DEVICE_EXTENSION));
+    {
+        PDEVICE_EXTENSION ext = (PDEVICE_EXTENSION)deviceObject->DeviceExtension;
+        KeInitializeMutex(&ext->InitLock, 0);
+        KeInitializeMutex(&ext->FifoD2B_High_Lock, 0);
+        KeInitializeMutex(&ext->FifoD2B_Low_Lock, 0);
+    }
     RtlZeroMemory(&g_rx_ring, sizeof(g_rx_ring));
+    KeInitializeSpinLock(&g_rx_ring.lock);
     g_DeviceObject = deviceObject;
     KeInitializeSpinLock(&g_irp_queue.Lock);
     KeInitializeSpinLock(&g_log_lock);
+    KeInitializeMutex(&g_log_io_lock, 0);
 
     /* Open log file once; drv_log buffers writes to avoid per-call I/O */
     {

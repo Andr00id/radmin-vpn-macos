@@ -168,18 +168,19 @@ static void sig_handler(int sig)
 static int write_exact(int fd, const void *buf, size_t n);
 static ssize_t tap_write(const void *frame, size_t len);
 
-/* Recalculate IP header checksum for a frame (eth + IP header) */
+/* Recalculate IP header checksum for a frame (eth + IP header).
+ * Caller must have validated (frame[14] >> 4) == 4, ihl >= 20, 14 + ihl <= frame_len. */
 static void fix_ip_checksum(uint8_t *frame)
 {
-    uint8_t ihl = (frame[14] & 0x0F) * 4;
+    uint8_t ihl = (uint8_t)((frame[14] & 0x0F) * 4);
     frame[24] = 0; frame[25] = 0;
     uint32_t sum = 0;
     for (int i = 0; i < ihl; i += 2)
         sum += ((uint32_t)frame[14 + i] << 8) | frame[15 + i];
     while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    uint16_t csum = ~((uint16_t)sum);
-    frame[24] = (csum >> 8) & 0xFF;
-    frame[25] = csum & 0xFF;
+    uint16_t csum = (uint16_t)~sum;
+    frame[24] = (uint8_t)((csum >> 8) & 0xFF);
+    frame[25] = (uint8_t)(csum & 0xFF);
 }
 
 /* Write a frame to either FIFO ([len16][frame]) or TAP (raw frame).
@@ -223,25 +224,30 @@ static int replicate_mcast_to_bcast(int write_fd, const uint8_t *frame, uint16_t
     if (frame[30] != 224 || frame[31] != 0 || frame[32] != 2 || frame[33] != 60)
         return 0;
 
-    /* Must be UDP (IP protocol field at offset 23) */
+    /* Must be UDP (IP protocol field at offset 23) with a valid IPv4 header */
+    if ((frame[14] >> 4) != 4) return 0;
     if (frame[23] != 17) return 0;
 
-    uint8_t ihl = (frame[14] & 0x0F) * 4;
+    uint8_t ihl = (uint8_t)((frame[14] & 0x0F) * 4);
+    if (ihl < 20 || (uint16_t)(14 + ihl + 8) > frame_len) return 0;
     int udp_csum_off = 14 + ihl + 6;  /* UDP checksum offset in frame */
 
     int count = 0;
     uint8_t copy[FRAME_MAX];
     if ((uint16_t)sizeof(copy) < frame_len) return 0;
+    static unsigned long mcast_rep_count = 0;
 
     /* --- Replica 1: 26.255.255.255 --- */
     memcpy(copy, frame, frame_len);
     memset(copy, 0xFF, 6);           /* broadcast MAC */
     copy[30] = 26; copy[31] = 255; copy[32] = 255; copy[33] = 255;
     fix_ip_checksum(copy);
-    if (frame_len > (uint16_t)(udp_csum_off + 1)) { copy[udp_csum_off] = 0; copy[udp_csum_off + 1] = 0; }
+    copy[udp_csum_off] = 0; copy[udp_csum_off + 1] = 0;
     if (write_frame(write_fd, copy, frame_len, is_fifo)) {
         count++;
-        fprintf(stderr, "tap_bridge: replicated 224.0.2.60 → 26.255.255.255 (%u bytes)\n", frame_len);
+        unsigned long n = __atomic_add_fetch(&mcast_rep_count, 1, __ATOMIC_RELAXED);
+        if (n <= 5 || (n % 100) == 0)
+            fprintf(stderr, "tap_bridge: replicated 224.0.2.60 → 26.255.255.255 #%lu (%u bytes)\n", n, frame_len);
     }
 
     /* --- Replica 2: 255.255.255.255 --- */
@@ -249,10 +255,12 @@ static int replicate_mcast_to_bcast(int write_fd, const uint8_t *frame, uint16_t
     memset(copy, 0xFF, 6);           /* broadcast MAC */
     copy[30] = 255; copy[31] = 255; copy[32] = 255; copy[33] = 255;
     fix_ip_checksum(copy);
-    if (frame_len > (uint16_t)(udp_csum_off + 1)) { copy[udp_csum_off] = 0; copy[udp_csum_off + 1] = 0; }
+    copy[udp_csum_off] = 0; copy[udp_csum_off + 1] = 0;
     if (write_frame(write_fd, copy, frame_len, is_fifo)) {
         count++;
-        fprintf(stderr, "tap_bridge: replicated 224.0.2.60 → 255.255.255.255 (%u bytes)\n", frame_len);
+        unsigned long n = __atomic_add_fetch(&mcast_rep_count, 1, __ATOMIC_RELAXED);
+        if (n <= 5 || (n % 100) == 0)
+            fprintf(stderr, "tap_bridge: replicated 224.0.2.60 → 255.255.255.255 #%lu (%u bytes)\n", n, frame_len);
     }
 
     return count;
@@ -305,7 +313,7 @@ static int write_exact(int fd, const void *buf, size_t n)
             return -1;
         }
         if (w == 0) return -1;
-        done += w;
+        done += (size_t)w;
     }
     return 0;
 }
@@ -371,17 +379,29 @@ static size_t   g_bpf_off = 0, g_bpf_end = 0;
  * host feth arrives here as input. SEESENT=0 keeps our own NDRV injections out. */
 static int open_bpf(const char *ifname)
 {
-    int fd = -1;
-    for (int i = 0; i < 256; i++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/bpf%d", i);
-        fd = open(path, O_RDWR);
-        if (fd >= 0 || errno != EBUSY) break;
+    /* Try macOS's cloning /dev/bpf first (avoids scanning /dev/bpf0..255). */
+    int fd = open("/dev/bpf", O_RDONLY);
+    if (fd < 0) {
+        for (int i = 0; i < 256; i++) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dev/bpf%d", i);
+            fd = open(path, O_RDONLY);
+            if (fd >= 0 || errno != EBUSY) break;
+        }
     }
     if (fd < 0) { perror("open /dev/bpf*"); return -1; }
 
-    u_int blen = 512 * 1024;
-    ioctl(fd, BIOCSBLEN, &blen);  /* must precede BIOCSETIF; kernel may clamp */
+    /* Must precede BIOCSETIF. If 512 KiB exceeds debug.bpf_maxbufsize, step
+     * down rather than silently falling back to the 4 KiB default. */
+    static const u_int try_blens[] = { 512 * 1024, 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024 };
+    u_int blen = 0;
+    for (size_t i = 0; i < sizeof(try_blens) / sizeof(try_blens[0]); i++) {
+        u_int req = try_blens[i];
+        if (ioctl(fd, BIOCSBLEN, &req) == 0) {
+            blen = req;
+            break;
+        }
+    }
 
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
@@ -395,7 +415,6 @@ static int open_bpf(const char *ifname)
     u_int one = 1, zero = 0;
     if (ioctl(fd, BIOCIMMEDIATE, &one) < 0) perror("tap_bridge: BIOCIMMEDIATE");
     if (ioctl(fd, BIOCSSEESENT, &zero) < 0) perror("tap_bridge: BIOCSSEESENT");
-    if (ioctl(fd, BIOCSHDRCMPLT, &one) < 0) perror("tap_bridge: BIOCSHDRCMPLT");
     /* Frames are addressed to peer MACs, not to this feth's own. */
     if (ioctl(fd, BIOCPROMISC, NULL) < 0) perror("tap_bridge: BIOCPROMISC");
 
@@ -435,9 +454,15 @@ static int open_tap(const char *dev_name, const char *peer_name)
     int fd = open_bpf(peer_name);
     if (fd < 0) return -1;
     g_ndrv_fd = open_ndrv(peer_name);
-    if (g_ndrv_fd < 0) { close(fd); return -1; }
-    fprintf(stderr, "tap_bridge: attached to '%s' via peer '%s' (bpf=%d ndrv=%d)\n",
-            dev_name, peer_name, fd, g_ndrv_fd);
+    if (g_ndrv_fd < 0) {
+        free(g_bpf_buf);
+        g_bpf_buf = NULL;
+        g_bpf_buflen = 0;
+        close(fd);
+        return -1;
+    }
+    fprintf(stderr, "tap_bridge: attached to '%s' via peer '%s' (bpf=%d ndrv=%d buf=%zu)\n",
+            dev_name, peer_name, fd, g_ndrv_fd, g_bpf_buflen);
     return fd;
 }
 
@@ -448,8 +473,11 @@ static ssize_t tap_write(const void *frame, size_t len)
     return w;
 }
 
-/* Returns the next frame's length, 0 for a frame that was skipped (truncated
- * capture or larger than cap), or the read() result when the buffer was empty. */
+/* Returns:
+ *   > 0 : next frame's length copied into out
+ *    -2 : buffered BPF records were skipped (truncated or > cap); return to select
+ *     0 : EOF from read()
+ *    -1 : error from read() (see errno) */
 static ssize_t tap_read(uint8_t *out, size_t cap)
 {
     if (g_bpf_off >= g_bpf_end) {
@@ -458,14 +486,31 @@ static ssize_t tap_read(uint8_t *out, size_t cap)
         g_bpf_off = 0;
         g_bpf_end = (size_t)n;
     }
-    const struct bpf_hdr *h = (const struct bpf_hdr *)(g_bpf_buf + g_bpf_off);
-    const uint8_t *pkt = g_bpf_buf + g_bpf_off + h->bh_hdrlen;
-    size_t caplen = h->bh_caplen;
-    g_bpf_off += BPF_WORDALIGN(h->bh_hdrlen + h->bh_caplen);
-    if (caplen != h->bh_datalen || caplen > cap)
-        return 0;
-    memcpy(out, pkt, caplen);
-    return (ssize_t)caplen;
+    while (g_bpf_off < g_bpf_end) {
+        size_t remain = g_bpf_end - g_bpf_off;
+        if (remain < sizeof(struct bpf_hdr)) {
+            g_bpf_off = g_bpf_end;
+            return -2;
+        }
+        const struct bpf_hdr *h = (const struct bpf_hdr *)(g_bpf_buf + g_bpf_off);
+        size_t hdrlen = h->bh_hdrlen;
+        size_t caplen = h->bh_caplen;
+        if (hdrlen < sizeof(struct bpf_hdr) || hdrlen > remain || caplen > remain - hdrlen) {
+            g_bpf_off = g_bpf_end;
+            return -2;
+        }
+        const uint8_t *pkt = g_bpf_buf + g_bpf_off + hdrlen;
+        size_t step = BPF_WORDALIGN(hdrlen + caplen);
+        if (step == 0 || step > remain)
+            g_bpf_off = g_bpf_end;
+        else
+            g_bpf_off += step;
+        if (caplen == 0 || caplen != h->bh_datalen || caplen > cap)
+            continue;
+        memcpy(out, pkt, caplen);
+        return (ssize_t)caplen;
+    }
+    return -2;
 }
 
 static int tap_has_buffered(void) { return g_bpf_off < g_bpf_end; }
@@ -509,15 +554,29 @@ static int tap_has_buffered(void) { return 0; }
 
 #endif
 
+/* Parse a non-negative numeric ID string strictly (unlike atoi, rejects junk). */
+static int parse_id_str(const char *s, unsigned long *out)
+{
+    if (!s || !*s || *s < '0' || *s > '9') return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return -1;
+    *out = v;
+    return 0;
+}
+
 /* When run as root through sudo (always the case on macOS), hand the FIFOs to
  * the invoking user: Wine runs as that user and must be able to open them,
  * and mkfifo's 0666 is cut down by root's umask. */
 static void give_fifo_to_sudo_user(const char *path)
 {
-    const char *uid = getenv("SUDO_UID"), *gid = getenv("SUDO_GID");
-    if (geteuid() != 0 || !uid || !gid) return;
+    const char *uid_s = getenv("SUDO_UID"), *gid_s = getenv("SUDO_GID");
+    unsigned long uid_v = 0, gid_v = 0;
+    if (geteuid() != 0 || parse_id_str(uid_s, &uid_v) < 0 || parse_id_str(gid_s, &gid_v) < 0)
+        return;
     /* lchown: never follow a link someone else planted at this path. */
-    if (lchown(path, (uid_t)atoi(uid), (gid_t)atoi(gid)) < 0)
+    if (lchown(path, (uid_t)uid_v, (gid_t)gid_v) < 0)
         fprintf(stderr, "tap_bridge: chown %s: %s\n", path, strerror(errno));
 }
 
@@ -581,7 +640,7 @@ static int read_exact(int fd, void *buf, size_t n)
          * EAGAIN as "drained", and a stale one here would spin forever on a
          * FIFO that select() keeps reporting readable at EOF. */
         if (r == 0) { errno = EPIPE; return -1; }
-        done += r;
+        done += (size_t)r;
     }
     return 0;
 }
@@ -620,7 +679,7 @@ static int json_str_array(const char *json, const char *key,
         if (*p == ']' || *p == '\0') break;
         if (*p != '"') { p++; continue; }
         p++; /* skip opening quote */
-        char *entry = out + (size_t)count * elem_size;
+        char *entry = out + (size_t)count * (size_t)elem_size;
         int i = 0;
         while (*p && *p != '"' && i < max_len - 1) entry[i++] = *p++;
         entry[i] = '\0';
@@ -636,7 +695,14 @@ static int json_str_array(const char *json, const char *key,
 static void load_filters_internal(void)
 {
     struct stat st;
-    if (lstat(FILTER_PATH, &st) != 0) return;
+    if (lstat(FILTER_PATH, &st) != 0) {
+        if (errno == ENOENT && filters_mtime != 0) {
+            memset(&filters, 0, sizeof(filters));
+            filters_mtime = 0;
+            fprintf(stderr, "tap_bridge: filter file removed, cleared filters\n");
+        }
+        return;
+    }
     if (st.st_mtime == filters_mtime) return;  /* unchanged */
 
     /* The bridge may run as root and /tmp is world-writable: read the filter
@@ -644,7 +710,11 @@ static void load_filters_internal(void)
     int ffd = open(FILTER_PATH, O_RDONLY | O_NOFOLLOW);
     if (ffd < 0) return;
     struct stat fst;
-    if (fstat(ffd, &fst) < 0 || !S_ISREG(fst.st_mode) ||
+    if (fstat(ffd, &fst) < 0) {
+        close(ffd);
+        return;
+    }
+    if (!S_ISREG(fst.st_mode) ||
         (fst.st_uid != geteuid() && fst.st_uid != g_owner_uid)) {
         if (fst.st_mtime != filters_mtime) {
             fprintf(stderr, "tap_bridge: ignoring %s (not a regular file owned by us)\n",
@@ -680,7 +750,7 @@ static void load_filters_internal(void)
                                         (char *)tmp.broadcast_block_ips, MAX_FILTERS, 48, 48);
     free(buf);
 
-    filters_mtime = st.st_mtime;
+    filters_mtime = fst.st_mtime;
     memcpy(&filters, &tmp, sizeof(filters));
     fprintf(stderr, "tap_bridge: filters loaded (ip=%d/%d mac=%d/%d bcast=%d/%d)\n",
             filters.block_ips_enabled, filters.blocked_ips_count,
@@ -739,7 +809,7 @@ static int mac_in_list(const uint8_t mac[6], const char list[][18], int count)
  * Returns: 0 = pass, 1 = drop
  *
  * Caller must hold g_filter_lock (read or write mode). drop_* counters are
- * therefore protected by the same lock.
+ * updated atomically since both threads hold rdlock concurrently.
  */
 static int should_drop_frame(const uint8_t *frame, uint16_t len, int direction)
 {
@@ -747,13 +817,13 @@ static int should_drop_frame(const uint8_t *frame, uint16_t len, int direction)
 
     /* ── Block MACs (both directions) ── */
     if (filters.block_macs_enabled && filters.blocked_macs_count > 0) {
-        const uint8_t *src_mac = frame;
-        const uint8_t *dst_mac = frame + 6;
+        const uint8_t *dst_mac = frame;
+        const uint8_t *src_mac = frame + 6;
         if (mac_in_list(src_mac, filters.blocked_macs, filters.blocked_macs_count) ||
             mac_in_list(dst_mac, filters.blocked_macs, filters.blocked_macs_count)) {
-            drop_mac++;
-            if (drop_mac <= 5 || (drop_mac % 100) == 0)
-                fprintf(stderr, "tap_bridge: DROP mac #%lu (dir=%s)\n", drop_mac,
+            unsigned long c = __atomic_add_fetch(&drop_mac, 1, __ATOMIC_RELAXED);
+            if (c <= 5 || (c % 100) == 0)
+                fprintf(stderr, "tap_bridge: DROP mac #%lu (dir=%s)\n", c,
                         direction ? "drv→TAP" : "TAP→drv");
             return 1;
         }
@@ -767,7 +837,7 @@ static int should_drop_frame(const uint8_t *frame, uint16_t len, int direction)
     if ((ip_ver_ihl >> 4) != 4 || (ip_ver_ihl & 0x0F) < 5) return 0;
 
     /* Validate IP total length fits within the frame payload */
-    uint16_t ip_total_len = ((uint16_t)frame[16] << 8) | frame[17];
+    uint16_t ip_total_len = (uint16_t)(((uint16_t)frame[16] << 8) | frame[17]);
     if (ip_total_len < 20 || ip_total_len > (len - 14)) return 0;
 
     const uint8_t *src_ip = frame + 26;
@@ -777,10 +847,10 @@ static int should_drop_frame(const uint8_t *frame, uint16_t len, int direction)
     if (filters.block_ips_enabled && filters.blocked_ips_count > 0) {
         if (ip_in_list(src_ip, filters.blocked_ips, filters.blocked_ips_count) ||
             ip_in_list(dst_ip, filters.blocked_ips, filters.blocked_ips_count)) {
-            drop_ip++;
-            if (drop_ip <= 5 || (drop_ip % 100) == 0)
+            unsigned long c = __atomic_add_fetch(&drop_ip, 1, __ATOMIC_RELAXED);
+            if (c <= 5 || (c % 100) == 0)
                 fprintf(stderr, "tap_bridge: DROP ip #%lu (dir=%s, src=%u.%u.%u.%u)\n",
-                        drop_ip, direction ? "drv→TAP" : "TAP→drv",
+                        c, direction ? "drv→TAP" : "TAP→drv",
                         src_ip[0], src_ip[1], src_ip[2], src_ip[3]);
             return 1;
         }
@@ -796,16 +866,16 @@ static int should_drop_frame(const uint8_t *frame, uint16_t len, int direction)
         if (ip_in_list(src_ip, filters.broadcast_block_ips, filters.broadcast_block_ips_count) ||
             ip_in_list(dst_ip, filters.broadcast_block_ips, filters.broadcast_block_ips_count)) {
             /* Check UDP port 4445 (src or dst) */
-            uint8_t ihl = (frame[14] & 0x0F) * 4;
+            uint8_t ihl = (uint8_t)((frame[14] & 0x0F) * 4);
             if (len < (uint16_t)(14 + ihl + 8)) return 0;  /* too short for UDP hdr */
             const uint8_t *udp_hdr = frame + 14 + ihl;
-            uint16_t src_port = ((uint16_t)udp_hdr[0] << 8) | udp_hdr[1];
-            uint16_t dst_port = ((uint16_t)udp_hdr[2] << 8) | udp_hdr[3];
+            uint16_t src_port = (uint16_t)(((uint16_t)udp_hdr[0] << 8) | udp_hdr[1]);
+            uint16_t dst_port = (uint16_t)(((uint16_t)udp_hdr[2] << 8) | udp_hdr[3]);
             if (src_port == 4445 || dst_port == 4445) {
-                drop_bcast++;
-                if (drop_bcast <= 5 || (drop_bcast % 100) == 0)
+                unsigned long c = __atomic_add_fetch(&drop_bcast, 1, __ATOMIC_RELAXED);
+                if (c <= 5 || (c % 100) == 0)
                     fprintf(stderr, "tap_bridge: DROP bcast #%lu (ip=%u.%u.%u.%u port=%u/%u)\n",
-                            drop_bcast, src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                            c, src_ip[0], src_ip[1], src_ip[2], src_ip[3],
                             src_port, dst_port);
                 return 1;
             }
@@ -911,6 +981,10 @@ static void inject_gratuitous_arp(const uint8_t ip[4], const uint8_t mac[6])
 /* Caller must hold g_arp_lock. */
 static void arp_cache_update(const uint8_t ip[4], const uint8_t mac[6])
 {
+    /* Ignore invalid / non-unicast sender entries (e.g. RFC 5227 ARP probes 0.0.0.0). */
+    if ((ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) ||
+        (ip[0] >= 224) || (mac[0] & 0x01))
+        return;
     if (g_have_local_ip && memcmp(ip, g_local_ip, 4) == 0) return;
     /* The host itself: answering its own ARP probes would look like an
      * address conflict to it. */
@@ -1166,10 +1240,12 @@ static void *outgoing_thread(void *arg)
 {
     (void)arg;
     uint8_t buf[RELAY_BUF_MAX];
+    struct timespec last_filter_check = {0};
 
     pthread_rwlock_wrlock(&g_filter_lock);
     load_filters_internal();
     pthread_rwlock_unlock(&g_filter_lock);
+    clock_gettime(CLOCK_MONOTONIC, &last_filter_check);
 
     while (__atomic_load_n(&running, __ATOMIC_RELAXED)) {
         if (retry_ring_flush() < 0) {
@@ -1178,25 +1254,51 @@ static void *outgoing_thread(void *arg)
             break;
         }
 
+        /* Periodically reload filters even during continuous traffic. */
+        {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec - last_filter_check.tv_sec >= 1) {
+                last_filter_check = now;
+                pthread_rwlock_wrlock(&g_filter_lock);
+                load_filters_internal();
+                pthread_rwlock_unlock(&g_filter_lock);
+            }
+        }
+
         /* Frames left over from the last BPF read (macOS) need no select. */
         if (!tap_has_buffered()) {
-            fd_set rfds;
+            int has_backlog = __atomic_load_n(&g_retry_head, __ATOMIC_RELAXED) !=
+                              __atomic_load_n(&g_retry_tail, __ATOMIC_RELAXED);
+            fd_set rfds, wfds;
             FD_ZERO(&rfds);
             FD_SET(g_tap_fd, &rfds);
+            int maxfd = g_tap_fd;
+            if (has_backlog) {
+                /* Watch b2d writability so queued frames flush immediately (~0ms)
+                 * instead of stalling up to 1s when macOS's 64 KiB pipe fills. */
+                FD_ZERO(&wfds);
+                FD_SET(g_b2d_fd, &wfds);
+                if (g_b2d_fd > maxfd) maxfd = g_b2d_fd;
+            }
 
             struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-            int ret = select(g_tap_fd + 1, &rfds, NULL, NULL, &tv);
+            int ret = select(maxfd + 1, &rfds, has_backlog ? &wfds : NULL, NULL, &tv);
             if (ret < 0) {
                 if (errno == EINTR) continue;
                 perror("tap_bridge: outgoing select");
                 __atomic_store_n(&running, 0, __ATOMIC_SEQ_CST);
                 break;
             }
-            if (ret == 0) {
-                pthread_rwlock_wrlock(&g_filter_lock);
-                load_filters_internal();
-                pthread_rwlock_unlock(&g_filter_lock);
+            if (ret == 0)
                 continue;
+
+            if (has_backlog && FD_ISSET(g_b2d_fd, &wfds)) {
+                if (retry_ring_flush() < 0) {
+                    fprintf(stderr, "tap_bridge: b2d write failed (retry flush)\n");
+                    __atomic_store_n(&running, 0, __ATOMIC_SEQ_CST);
+                    break;
+                }
             }
 
             if (!FD_ISSET(g_tap_fd, &rfds))
@@ -1204,10 +1306,19 @@ static void *outgoing_thread(void *arg)
         }
 
         ssize_t n = tap_read(buf, sizeof(buf));
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) perror("tap_bridge: read TAP");
-            continue;
+        if (n == -2)
+            continue;  /* skipped truncated/oversized BPF frame */
+        if (n == 0) {
+            fprintf(stderr, "tap_bridge: TAP/BPF EOF — exiting\n");
+            __atomic_store_n(&running, 0, __ATOMIC_SEQ_CST);
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            perror("tap_bridge: read TAP");
+            __atomic_store_n(&running, 0, __ATOMIC_SEQ_CST);
+            break;
         }
 
         uint16_t len = (uint16_t)n;
@@ -1228,7 +1339,7 @@ static void *outgoing_thread(void *arg)
         combined[0] = (uint8_t)(len & 0xFF);
         combined[1] = (uint8_t)((len >> 8) & 0xFF);
         memcpy(combined + 2, buf, len);
-        uint16_t total_len = 2 + len;
+        uint16_t total_len = (uint16_t)(2 + len);
 
         /* Frames still queued from an earlier EAGAIN go first: writing this
          * one past them would reorder TCP segments (dup-ACKs, retransmits,
@@ -1255,13 +1366,30 @@ static void *outgoing_thread(void *arg)
             g_tap_to_drv++;
             if (g_tap_to_drv <= 5 || (g_tap_to_drv % 100) == 0)
                 fprintf(stderr, "tap_bridge: TAP→drv #%lu (%d bytes)\n", g_tap_to_drv, (int)n);
+            replicate_mcast_to_bcast(g_b2d_fd, buf, len, 1);
         }
-
-        replicate_mcast_to_bcast(g_b2d_fd, buf, len, 1);
     }
 
     __atomic_store_n(&running, 0, __ATOMIC_SEQ_CST);
     return NULL;
+}
+
+static void cleanup_tap_resources(void)
+{
+    if (g_tap_fd >= 0) { close(g_tap_fd); g_tap_fd = -1; }
+#ifdef __APPLE__
+    if (g_ndrv_fd >= 0) { close(g_ndrv_fd); g_ndrv_fd = -1; }
+    free(g_bpf_buf);
+    g_bpf_buf = NULL;
+    g_bpf_buflen = 0;
+#endif
+}
+
+static void unlink_fifos(void)
+{
+    unlink(FIFO_B2D);
+    unlink(FIFO_D2B_HIGH);
+    unlink(FIFO_D2B_LOW);
 }
 
 int main(int argc, char *argv[])
@@ -1273,9 +1401,16 @@ int main(int argc, char *argv[])
     const char *peer_name = NULL;
 #endif
 
-    signal(SIGINT, sig_handler);
-    signal(SIGTERM, sig_handler);
-    signal(SIGPIPE, SIG_IGN);
+    /* Use sigaction without SA_RESTART so blocking read()/open() wake promptly. */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        signal(SIGPIPE, SIG_IGN);
+    }
 
     /* Attach to existing TAP (created by run.sh with ip tuntap add, or the
      * feth pair created by run_macos.sh) */
@@ -1286,32 +1421,36 @@ int main(int argc, char *argv[])
     detect_local_ip(dev_name);
     detect_tap_mac(dev_name);
 
-    const char *sudo_uid = getenv("SUDO_UID");
-    g_owner_uid = (geteuid() == 0 && sudo_uid) ? (uid_t)atoi(sudo_uid) : geteuid();
+    {
+        unsigned long uid_v = 0;
+        const char *sudo_uid = getenv("SUDO_UID");
+        g_owner_uid = (geteuid() == 0 && parse_id_str(sudo_uid, &uid_v) == 0)
+                      ? (uid_t)uid_v : geteuid();
+    }
 
     /* Create FIFOs */
-    if (create_fifos() < 0) { close(tap_fd); return 1; }
+    if (create_fifos() < 0) { cleanup_tap_resources(); return 1; }
 
     fprintf(stderr, "tap_bridge: opening FIFOs (will block until driver connects)...\n");
 
     /* Open the d2b read ends first (non-blocking) so the driver can open the
      * matching write ends without blocking when it starts up. */
     int d2b_high_fd = open(FIFO_D2B_HIGH, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (d2b_high_fd < 0) { perror("open d2b_high"); close(tap_fd); return 1; }
+    if (d2b_high_fd < 0) { perror("open d2b_high"); unlink_fifos(); cleanup_tap_resources(); return 1; }
 #ifdef F_SETPIPE_SZ  /* Linux only; macOS pipes grow to 64 KiB on their own */
     if (fcntl(d2b_high_fd, F_SETPIPE_SZ, 256 * 1024) < 0)
         perror("tap_bridge: fcntl high pipe size");
 #endif
 
     int d2b_low_fd = open(FIFO_D2B_LOW, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (d2b_low_fd < 0) { perror("open d2b_low"); close(tap_fd); close(d2b_high_fd); return 1; }
+    if (d2b_low_fd < 0) { perror("open d2b_low"); close(d2b_high_fd); unlink_fifos(); cleanup_tap_resources(); return 1; }
 #ifdef F_SETPIPE_SZ
     if (fcntl(d2b_low_fd, F_SETPIPE_SZ, 1024 * 1024) < 0)
         perror("tap_bridge: fcntl low pipe size");
 #endif
 
     int b2d_fd = open(FIFO_B2D, O_WRONLY | O_NOFOLLOW);
-    if (b2d_fd < 0) { perror("open b2d"); close(tap_fd); close(d2b_high_fd); close(d2b_low_fd); return 1; }
+    if (b2d_fd < 0) { perror("open b2d"); close(d2b_high_fd); close(d2b_low_fd); unlink_fifos(); cleanup_tap_resources(); return 1; }
     int flags = fcntl(b2d_fd, F_GETFL, 0);
     if (flags >= 0) fcntl(b2d_fd, F_SETFL, flags | O_NONBLOCK);
 
@@ -1327,7 +1466,8 @@ int main(int argc, char *argv[])
         close(d2b_low_fd);
         close(d2b_high_fd);
         close(b2d_fd);
-        close(tap_fd);
+        unlink_fifos();
+        cleanup_tap_resources();
         return 1;
     }
     if (pthread_create(&in_thr, NULL, incoming_thread, NULL) != 0) {
@@ -1337,7 +1477,8 @@ int main(int argc, char *argv[])
         close(d2b_low_fd);
         close(d2b_high_fd);
         close(b2d_fd);
-        close(tap_fd);
+        unlink_fifos();
+        cleanup_tap_resources();
         return 1;
     }
 
@@ -1346,15 +1487,16 @@ int main(int argc, char *argv[])
     pthread_join(out_thr, NULL);
 
     fprintf(stderr, "tap_bridge: shutting down (TAP→drv=%lu, drv→TAP high=%lu low=%lu, drops: ip=%lu mac=%lu bcast=%lu, arp: snooped=%lu replies=%lu)\n",
-            g_tap_to_drv, g_drv_to_tap_high, g_drv_to_tap_low, drop_ip, drop_mac, drop_bcast,
+            g_tap_to_drv, g_drv_to_tap_high, g_drv_to_tap_low,
+            __atomic_load_n(&drop_ip, __ATOMIC_RELAXED),
+            __atomic_load_n(&drop_mac, __ATOMIC_RELAXED),
+            __atomic_load_n(&drop_bcast, __ATOMIC_RELAXED),
             g_arp_snooped, g_arp_replies_sent);
 
     close(d2b_low_fd);
     close(d2b_high_fd);
     close(b2d_fd);
-    close(tap_fd);
-    unlink(FIFO_B2D);
-    unlink(FIFO_D2B_HIGH);
-    unlink(FIFO_D2B_LOW);
+    unlink_fifos();
+    cleanup_tap_resources();
     return 0;
 }

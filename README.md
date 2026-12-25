@@ -90,12 +90,14 @@ CrossOver: дальний вызов/возврат вместо дальнег�
 
 | Флаг | Что делает |
 |---|---|
-| `--installer <путь>` | свой установщик Radmin (только при первом запуске) |
+| `--installer <путь>` | свой установщик Radmin (первый запуск / `--update`) |
 | `--no-ui` | запустить только службу, без окна |
 | `--update` | обновить Radmin до проверенной версии; Radmin ID сохраняется |
 | `--no-broadcast-routes` | не переводить broadcast/multicast на VPN |
 | `--no-retina` | рисовать окно в обычном разрешении |
 | `--import-crossover-id` | заменить Radmin ID на тот, что в бутылке CrossOver `RadminVPN` |
+| `--fix-chat` | пропатчить Qt `qwindows.dll` против падения чата на шрифтах (нужен `python3`) |
+| `-h`, `--help` | показать справку по флагам и переменным окружения |
 
 ## Если что-то не так
 
@@ -121,8 +123,11 @@ CrossOver: дальний вызов/возврат вместо дальнег�
 - **В консоли `wineserver: sock_get_ntstatus() can't map error: Host is down`** — безвредно:
   Radmin пробует подключиться к домашнему адресу друга, которого нет в вашей сети, и
   переходит к следующему.
-- **Логи**: `/tmp/radmin_bridge.log`, `radmin_driver.log`, `radmin_service.log`,
-  `radmin_relay.log`, `radmin_gui.log`. Если служба не поднялась, скрипт сам выводит сводку.
+- **Логи и диагностика**: `./health_check.sh` проверяет окружение на macOS (Rosetta 2,
+  Wine, `wow64cpu.dll`, артефакты сборки, конфликт `utun*`). Логи лежат в
+  `/tmp/radmin_bridge.log`, `radmin_driver.log`, `radmin_service.log`, `radmin_relay.log`,
+  `radmin_gui.log` и `radmin_crash.log` внутри префикса. Если служба не поднялась, скрипт сам
+  выводит сводку. Для полного архива логов при выходе: `RVPN_DEBUG=1 ./run_macos.sh`.
   Подробные логи Wine: `RVPN_SVC_WINEDEBUG=+seh,+tid ./run_macos.sh`.
 
 ## Что изменено относительно radmin-vpn-linux

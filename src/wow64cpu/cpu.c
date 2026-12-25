@@ -54,7 +54,8 @@ struct thunk_opcodes
     struct thunk_32to64 unix_thunk;
 };
 /* Rosetta: enter 64-bit mode with a far call, then drop its 8-byte return
- * frame and jump on, leaving the stack exactly as the ljmp thunk would. */
+ * frame with LEA (preserving EFLAGS for syscall_32to64's pushfq) and jump on,
+ * leaving the stack and flags exactly as the ljmp thunk would. */
 struct thunk_32to64_call
 {
     BYTE    lcall;    /* call far, absolute indirect */
@@ -62,7 +63,7 @@ struct thunk_32to64_call
     DWORD   op;       /* -> addr */
     DWORD   addr;     /* -> code (64-bit) */
     WORD    cs;
-    BYTE    code[9];  /* addl $8,%esp; jmp *0(%rip) */
+    BYTE    code[10]; /* leal 8(%rsp),%esp; jmp *0(%rip) */
     ULONG64 target;
 };
 struct thunk_opcodes_call
@@ -362,8 +363,8 @@ static BOOL running_under_rosetta(void)
 /* Rosetta: see struct thunk_32to64_call. */
 static void init_call_thunk( struct thunk_32to64_call *thunk, void *target )
 {
-    static const BYTE code[9] = { 0x83, 0xc4, 0x08,               /* addl $8,%esp */
-                                  0xff, 0x25, 0x00, 0x00, 0x00, 0x00 }; /* jmp *0(%rip) */
+    static const BYTE code[10] = { 0x8d, 0x64, 0x24, 0x08,         /* leal 8(%rsp),%esp (no EFLAGS clobber) */
+                                   0xff, 0x25, 0x00, 0x00, 0x00, 0x00 }; /* jmp *0(%rip) */
 
     thunk->lcall  = 0xff;
     thunk->modrm  = 0x1d;

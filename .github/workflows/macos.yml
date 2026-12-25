@@ -26,6 +26,24 @@ jobs:
           /bin/bash -n run_macos.sh
           /bin/bash -n macos_guard.sh
           /bin/bash -n lib.sh
+          /bin/bash -n latency_check.sh
+          /bin/bash -n health_check.sh
+          /bin/bash -n packaging/package-macos.sh
+
+      - name: Verify built binary properties
+        run: |
+          lipo -archs build/tap_bridge | grep -q 'arm64'
+          lipo -archs build/tap_bridge | grep -q 'x86_64'
+          # Verify wow64cpu.dll builtin stamp at offset 0x40 and no HIGH_ENTROPY_VA/DYNAMIC_BASE
+          python3 -c '
+          import struct, sys
+          d = open("build/wow64cpu.dll", "rb").read()
+          assert d[64:81] == b"Wine builtin DLL\0", f"missing Wine builtin stamp: {d[64:81]!r}"
+          pe = struct.unpack_from("<I", d, 0x3c)[0]
+          dll_chars = struct.unpack_from("<H", d, pe + 24 + 70)[0]
+          assert (dll_chars & 0x0060) == 0, f"wow64cpu.dll has ASLR/HIGH_ENTROPY_VA: {dll_chars:#x}"
+          print(f"wow64cpu.dll OK (stamp present, DllCharacteristics={dll_chars:#x})")
+          '
 
       - name: Package
         run: ./packaging/package-macos.sh "${GITHUB_REF_NAME//\//-}"

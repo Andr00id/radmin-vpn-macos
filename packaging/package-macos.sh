@@ -22,9 +22,13 @@ done
 
 rm -rf "$OUT/stage" "$OUT/$NAME.zip" "$OUT/$NAME.tar.gz"
 mkdir -p "$STAGE/build"
-cp "$DIR/run_macos.sh" "$DIR/macos_guard.sh" "$DIR/lib.sh" "$DIR/LICENSE" "$DIR/README.md" "$STAGE/"
+cp "$DIR/run_macos.sh" "$DIR/macos_guard.sh" "$DIR/lib.sh" \
+   "$DIR/latency_check.sh" "$DIR/health_check.sh" "$DIR/patch_qwindows_font.py" \
+   "$DIR/LICENSE" "$DIR/README.md" "$DIR/README-linux.md" "$STAGE/"
 for f in $BINS; do cp "$DIR/build/$f" "$STAGE/build/"; done
-chmod +x "$STAGE/run_macos.sh" "$STAGE/macos_guard.sh" "$STAGE/build/tap_bridge"
+chmod +x "$STAGE/run_macos.sh" "$STAGE/macos_guard.sh" \
+         "$STAGE/latency_check.sh" "$STAGE/health_check.sh" \
+         "$STAGE/build/tap_bridge"
 
 # Same tree twice: zip for Finder, tar.gz for the terminal (keeps modes as-is).
 ( cd "$OUT/stage" && zip -qry "$OUT/$NAME.zip" "$NAME" )
